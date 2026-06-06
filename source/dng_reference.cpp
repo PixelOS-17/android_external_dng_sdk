@@ -2593,7 +2593,7 @@ void RefVignette32 (real32 *sPtr,
 		
 		blackOffset2 = ((real32) blackLevel) / 65535.0f;
 		blackScale2	 = 1.0f - blackOffset2;
-		blackScale1	 = 1.0f / blackScale2;
+		blackScale1	 = (blackScale2 != 0.0) ? 1.0f / blackScale2 : 0.0;
 		blackOffset1 = 1.0f - blackScale1;
  
 		for (uint32 plane = 0; plane < planes; plane++)
@@ -2868,8 +2868,10 @@ void RefMapArea16 (uint16 *dPtr,
 				
 				count -= blocks << 4;
 				d2	  += blocks << 4;
-				
-				while (blocks--)
+
+// BEGIN GOOGLE MODIFICATION
+				for (; blocks > 0; blocks--)
+// END GOOGLE MODIFICATION
 					{
 				
 					uint32 x0, x1, x2, x3, x4, x5, x6, x7;
@@ -3009,7 +3011,7 @@ void RefBaselineMapPoly32 (real32 *dPtr,
 		
 		blackOffset2 = ((real32) blackLevel) / 65535.0f;
 		blackScale2	 = 1.0f - blackOffset2;
-		blackScale1	 = 1.0f / blackScale2;
+		blackScale1	 = (blackScale2 != 0.0) ? 1.0f / blackScale2 : 0.0;
 		blackOffset1 = 1.0f - blackScale1;
 		
 		}
