@@ -1631,19 +1631,30 @@ void dng_info::ParseMakerNote (dng_host &host,
 						   tcMamiyaMakerNote);
 						   
 		// Mamiya uses a MakerNote chain.
+		
+		// BEGIN GOOGLE MODIFICATION
+		uint32 mamiyaChainCount = 0;
+		// END GOOGLE MODIFICATION
 						   
 		while (fMakerNoteNextIFD)
 			{
-						   
-			ParseMakerNoteIFD (host,
-							   stream,
-							   makerNoteCount,
-							   offsetDelta + fMakerNoteNextIFD,
-							   offsetDelta,
-							   minOffset,
-							   maxOffset,
-							   tcMamiyaMakerNote);
-							   
+			// BEGIN GOOGLE MODIFICATION
+			if (mamiyaChainCount++ > kMaxParseDepth)
+				{
+				break;
+				}
+			if (!ParseMakerNoteIFD (host,
+								   stream,
+								   makerNoteCount,
+								   offsetDelta + fMakerNoteNextIFD,
+								   offsetDelta,
+								   minOffset,
+								   maxOffset,
+								   tcMamiyaMakerNote))
+				{
+				break;
+				}
+			// END GOOGLE MODIFICATION
 			}
 						   
 		return;
