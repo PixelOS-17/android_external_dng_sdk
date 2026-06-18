@@ -21,6 +21,10 @@ cc_fuzz {
         "-Wno-unused-parameter",
         "-fexceptions",
     ],
+    //TODO: b/481139343 - Temporary workaround, will be reverted once a viable fix is found.
+    sanitize: {
+        hwaddress: false,
+    },
     static_libs: [
         "libdng_sdk",
         "libexpat",
@@ -41,6 +45,13 @@ cc_fuzz {
         "seeds/CVE_2020_9589/poc.dng",
     ],
     fuzz_config: {
-       cc: ["android-security-assurance-redteam@google.com"],
+        cc: [
+            "android-security-assurance-redteam@google.com",
+        ],
+        description: "Targets the APIs of libdng_sdk",
+        vector: "remote",
+        service_privilege: "privileged",
+        users: "single_user",
+        fuzzed_code_usage: "shipped",
     },
 }
