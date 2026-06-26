@@ -34,6 +34,7 @@ cc_fuzz {
         "libjxl",
         "libhwy",
         "libbrotli",
+        "libskia_skcms",
     ],
     target: {
         darwin: {

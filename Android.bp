@@ -259,6 +259,7 @@ cc_library_static {
     whole_static_libs: [
         "libexpat",
         "libjxl",
+        "libskia_skcms",
     ],
 
     export_static_lib_headers: [
