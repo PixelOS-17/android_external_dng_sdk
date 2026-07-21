@@ -113,7 +113,12 @@ class dng_fingerprint
 		/// Convert fingerprint to UTF-8 string and return result as a dng_string.
 
 		dng_string ToUtf8HexString () const;
+		
+		/// Utility function to convert hex char to a numbrer.
+		/// Returns -1 if invalid hex charactor.
 
+		static int HexCharToNum (char hexChar);
+		
 		/// Convert UTF-8 string to fingerprint. Returns true on success, false on
 		/// failure.
 		///
@@ -133,6 +138,12 @@ class dng_fingerprint
 		/// \retval True indicates success.
 
 		bool FromUtf8HexString (const dng_string &inputStr);
+
+		/// Convert fingerprint to UTF-8 string in UUID format (with possibly
+		/// a few bits modified to conform to the UUID format rules) and
+		/// return result as a dng_string.
+
+		dng_string ToUtf8ClosestUUIDString () const;
 
 	};
 

@@ -11,6 +11,7 @@
 #include "dng_bottlenecks.h"
 #include "dng_exceptions.h"
 #include "dng_flags.h"
+#include "dng_safe_arithmetic.h"
 #include "dng_tag_types.h"
 #include "dng_tag_values.h"
 #include "dng_utils.h"
@@ -81,6 +82,31 @@ static int32 NegateStepChecked (int32 step)
 		}
 
 	return -step;
+
+	}
+
+/*****************************************************************************/
+
+static bool CanCoalesceStep (int32 outerStep,
+							 uint32 innerCount,
+							 int32 innerStep)
+	{
+
+	int32 innerCount32 = 0;
+
+	if (!ConvertUint32ToInt32 (innerCount, &innerCount32))
+		{
+		return false;
+		}
+
+	int32 coalescedStep = 0;
+
+	if (!SafeInt32Mult (innerCount32, innerStep, &coalescedStep))
+		{
+		return false;
+		}
+
+	return outerStep == coalescedStep;
 
 	}
 
@@ -316,17 +342,25 @@ void OptimizeOrder (const void *&sPtr,
 	dStep1 = step [index1];
 	dStep2 = step [index2];
 	
-	if (sStep0 == ((int32) count1) * sStep1 &&
-		dStep0 == ((int32) count1) * dStep1)
+	// CR-4208475 P-L1: These final coalescing checks are an optimization.
+	// If the step product or combined loop count cannot be represented,
+	// leave the dimensions split instead of evaluating signed-overflow math.
+
+	uint32 coalescedCount = 0;
+
+	if (CanCoalesceStep (sStep0, count1, sStep1) &&
+		CanCoalesceStep (dStep0, count1, dStep1) &&
+		SafeUint32Mult (count1, count0, &coalescedCount))
 		{
-		count1 *= count0;
+		count1 = coalescedCount;
 		count0 = 1;
 		}
 	
-	if (sStep1 == ((int32) count2) * sStep2 &&
-		dStep1 == ((int32) count2) * dStep2)
+	if (CanCoalesceStep (sStep1, count2, sStep2) &&
+		CanCoalesceStep (dStep1, count2, dStep2) &&
+		SafeUint32Mult (count2, count1, &coalescedCount))
 		{
-		count2 *= count1;
+		count2 = coalescedCount;
 		count1 = 1;
 		}
 	
@@ -560,7 +594,6 @@ dng_pixel_buffer & dng_pixel_buffer::operator= (const dng_pixel_buffer &buffer)
 	fPlaneStep	= buffer.fPlaneStep;
 	fPixelType	= buffer.fPixelType;
 	fPixelSize	= buffer.fPixelSize;
-	fPixelType	= buffer.fPixelType;
 	fData		= buffer.fData;
 	fDirty		= buffer.fDirty;
 	
@@ -717,7 +750,7 @@ void dng_pixel_buffer::SetConstant (const dng_rect &area,
 			if (rows == 1 && cols == 1 && dPlaneStep == 1 && value == 0)
 				{
 				
-				DoZeroBytes (dPtr, planes << 1);
+				DoZeroBytes (dPtr, SafeUint32Mult (planes, 2));
 				
 				}
 				
@@ -745,7 +778,7 @@ void dng_pixel_buffer::SetConstant (const dng_rect &area,
 			if (rows == 1 && cols == 1 && dPlaneStep == 1 && value == 0)
 				{
 				
-				DoZeroBytes (dPtr, planes << 2);
+				DoZeroBytes (dPtr, SafeUint32Mult (planes, 4));
 				
 				}
 				
@@ -906,7 +939,7 @@ void dng_pixel_buffer::CopyArea (const dng_pixel_buffer &src,
 			
 			DoCopyBytes (sPtr,
 						 dPtr, 
-						 planes * fPixelSize);
+						 SafeUint32Mult (planes, fPixelSize));
 			
 			}
 			
@@ -1532,7 +1565,17 @@ void dng_pixel_buffer::RepeatSubArea (const dng_rect subArea,
 									  uint32 repeatV,
 									  uint32 repeatH)
 	{
-	
+
+	// CR-4208475 N-L8: dng_rect ctors below narrow (int32 + uint32) results
+	// back to int32; values above INT32_MAX would wrap silently. Mirrors the
+	// M-L4 guard in dng_image::Get for the same shape. Existing callers
+	// pass small Bayer-phase repeats, so this is defense-in-depth at the
+	// public API boundary.
+
+	DNG_REQUIRE (repeatV <= (uint32) 0x7FFFFFFF &&
+				 repeatH <= (uint32) 0x7FFFFFFF,
+				 "Invalid repeat in dng_pixel_buffer::RepeatSubArea");
+
 	if (fArea.t < subArea.t)
 		{
 		

@@ -49,6 +49,248 @@
 
 /*****************************************************************************/
 
+static const uint32 kMaxEmbeddedMakerNoteBlockSize	= 128u * 1024u * 1024u;
+static const uint32 kMaxEmbeddedIPTCBlockSize		= 128u * 1024u * 1024u;
+static const uint32 kMaxEmbeddedXMPBlockSize		= 128u * 1024u * 1024u;
+static const uint32 kTrimmedEmbeddedXMPPaddingSize	= 4096u;
+
+/*****************************************************************************/
+
+static bool IsXMPPacketWhitespace (uint8 ch)
+	{
+
+	return ch == ' '  ||
+		   ch == '\t' ||
+		   ch == '\n' ||
+		   ch == '\r';
+
+	}
+
+/*****************************************************************************/
+
+static bool FindPatternInStream (dng_stream &stream,
+								 uint64 offset,
+								 uint64 count,
+								 const char *pattern,
+								 uint32 patternSize,
+								 uint64 &patternOffset)
+	{
+
+	DNG_REQUIRE (patternSize > 0, "Expected pattern");
+
+	const uint32 kBufferSize = 64u * 1024u;
+
+	dng_memory_data buffer (kBufferSize + patternSize);
+
+	uint8 *data = buffer.Buffer_uint8 ();
+
+	uint32 carryCount = 0;
+
+	uint64 position = offset;
+	uint64 remaining = count;
+
+	while (remaining)
+		{
+
+		uint32 readCount = (uint32) Min_uint64 (remaining, kBufferSize);
+
+		stream.SetReadPosition (position);
+
+		stream.Get (data + carryCount, readCount);
+
+		uint32 searchCount = carryCount + readCount;
+
+		for (uint32 j = 0; j + patternSize <= searchCount; j++)
+			{
+
+			if (!memcmp (data + j, pattern, patternSize))
+				{
+
+				patternOffset = position - carryCount + j;
+
+				return true;
+
+				}
+
+			}
+
+		carryCount = Min_uint32 (patternSize - 1, searchCount);
+
+		if (carryCount)
+			{
+			memmove (data, data + searchCount - carryCount, carryCount);
+			}
+
+		position += readCount;
+		remaining -= readCount;
+
+		}
+
+	return false;
+
+	}
+
+/*****************************************************************************/
+
+static bool StreamRangeIsXMPPacketWhitespace (dng_stream &stream,
+											  uint64 offset,
+											  uint64 count)
+	{
+
+	const uint32 kBufferSize = 64u * 1024u;
+
+	dng_memory_data buffer (kBufferSize);
+
+	uint64 position = offset;
+	uint64 remaining = count;
+
+	while (remaining)
+		{
+
+		uint32 readCount = (uint32) Min_uint64 (remaining, kBufferSize);
+
+		stream.SetReadPosition (position);
+
+		stream.Get (buffer.Buffer (), readCount);
+
+		const uint8 *data = buffer.Buffer_uint8 ();
+
+		for (uint32 j = 0; j < readCount; j++)
+			{
+
+			if (!IsXMPPacketWhitespace (data [j]))
+				{
+				return false;
+				}
+
+			}
+
+		position += readCount;
+		remaining -= readCount;
+
+		}
+
+	return true;
+
+	}
+
+/*****************************************************************************/
+
+// CR-4209376: Some legacy DNG files contain small valid XMP packets with
+// pathological amounts of packet padding.  Keep the embedded metadata block
+// allocation cap, but allow these files after verifying that the oversized
+// portion is only XML packet whitespace and trimming it to a normal reserve.
+
+static dng_memory_block * ReadEmbeddedXMPBlock (dng_host &host,
+												dng_stream &stream,
+												uint64 offset,
+												uint32 count)
+	{
+
+	if (count <= kMaxEmbeddedXMPBlockSize)
+		{
+
+		AutoPtr<dng_memory_block> block (host.Allocate (count));
+
+		stream.SetReadPosition (offset);
+
+		stream.Get (block->Buffer (),
+					block->LogicalSize ());
+
+		return block.Release ();
+
+		}
+
+	const char kXMPMetaEnd [] = "</x:xmpmeta>";
+	const char kXMPPacketEndStart [] = "<?xpacket end=";
+	const char kXMPPacketEndClose [] = "?>";
+
+	uint64 xmpMetaEndOffset = 0;
+
+	if (!FindPatternInStream (stream,
+							  offset,
+							  kMaxEmbeddedXMPBlockSize,
+							  kXMPMetaEnd,
+							  (uint32) strlen (kXMPMetaEnd),
+							  xmpMetaEndOffset))
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	uint64 contentEndOffset = xmpMetaEndOffset + strlen (kXMPMetaEnd);
+
+	uint64 packetEndStartOffset = 0;
+
+	if (!FindPatternInStream (stream,
+							  contentEndOffset,
+							  offset + count - contentEndOffset,
+							  kXMPPacketEndStart,
+							  (uint32) strlen (kXMPPacketEndStart),
+							  packetEndStartOffset))
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	if (!StreamRangeIsXMPPacketWhitespace (stream,
+										   contentEndOffset,
+										   packetEndStartOffset - contentEndOffset))
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	uint64 packetEndCloseOffset = 0;
+
+	if (!FindPatternInStream (stream,
+							  packetEndStartOffset,
+							  offset + count - packetEndStartOffset,
+							  kXMPPacketEndClose,
+							  (uint32) strlen (kXMPPacketEndClose),
+							  packetEndCloseOffset))
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	uint64 packetEndOffset = packetEndCloseOffset + strlen (kXMPPacketEndClose);
+
+	if (!StreamRangeIsXMPPacketWhitespace (stream,
+										   packetEndOffset,
+										   offset + count - packetEndOffset))
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	uint32 contentSize = (uint32) (contentEndOffset - offset);
+	uint32 trailerSize = (uint32) (packetEndOffset - packetEndStartOffset);
+	uint32 trimmedSize = contentSize +
+						 kTrimmedEmbeddedXMPPaddingSize +
+						 trailerSize;
+
+	if (trimmedSize > kMaxEmbeddedXMPBlockSize)
+		{
+		ThrowBadFormat ("XMP block too large");
+		}
+
+	AutoPtr<dng_memory_block> block (host.Allocate (trimmedSize));
+
+	uint8 *dst = block->Buffer_uint8 ();
+
+	stream.SetReadPosition (offset);
+
+	stream.Get (dst, contentSize);
+
+	memset (dst + contentSize, ' ', kTrimmedEmbeddedXMPPaddingSize);
+
+	stream.SetReadPosition (packetEndStartOffset);
+
+	stream.Get (dst + contentSize + kTrimmedEmbeddedXMPPaddingSize,
+				trailerSize);
+
+	return block.Release ();
+
+	}
+
+/*****************************************************************************/
+
 void dng_semantic_mask::CalcMaskSubArea (dng_point &origin,
 										 dng_rect &wholeImageArea) const
 	{
@@ -1809,9 +2051,9 @@ dng_fingerprint dng_negative::FindImageDigest (dng_host &host,
 		
 		image.Get (buffer);
 		
-		uint32 count = buffer.fArea.H () *
-					   buffer.fRowStep *
-					   buffer.fPixelSize;
+		uint32 count = SafeUint32Mult (buffer.fArea.H (),
+									   (uint32) buffer.fRowStep,
+									   buffer.fPixelSize);
 					   
 		#if qDNGBigEndian
 		
@@ -1935,16 +2177,26 @@ class dng_find_new_raw_image_digest_task : public dng_area_task
 			,	fTilesDown	 (0)
 			,	fTileCount	 (0)
 			,	fTileHash    ()
-			
+
 			{
-			
+
 			fMinTaskArea = 1;
-									
+
+			// CR-4208475 N-M5: reject empty image bounds before fUnitCell
+			// collapses to (0, 0) and Start / Process divide by it. The
+			// digest API has no meaningful answer for an empty image, so
+			// fail-closed mirrors the D-1-8 dng_tile_iterator pattern.
+
+			if (fImage.Bounds ().IsEmpty ())
+				{
+				ThrowProgramError ("Empty image bounds in tile digest task");
+				}
+
 			fUnitCell = dng_point (Min_int32 (kTileSize, fImage.Bounds ().H ()),
 								   Min_int32 (kTileSize, fImage.Bounds ().W ()));
-								   
+
 			fMaxTileSize = fUnitCell;
-						
+
 			}
 	
 		virtual void Start (uint32 threadCount,
@@ -1962,7 +2214,7 @@ class dng_find_new_raw_image_digest_task : public dng_area_task
 			fTilesAcross = (fImage.Bounds ().W () + fUnitCell.h - 1) / fUnitCell.h;
 			fTilesDown	 = (fImage.Bounds ().H () + fUnitCell.v - 1) / fUnitCell.v;
 			
-			fTileCount = fTilesAcross * fTilesDown;
+			fTileCount = SafeUint32Mult (fTilesAcross, fTilesDown);
 						 
 			fTileHash.Reset (fTileCount);
 			
@@ -2004,9 +2256,9 @@ class dng_find_new_raw_image_digest_task : public dng_area_task
 			
 			fImage.Get (buffer);
 			
-			uint32 count = buffer.fPlaneStep *
-						   buffer.fPlanes *
-						   buffer.fPixelSize;
+			uint32 count = SafeUint32Mult ((uint32) buffer.fPlaneStep,
+										   buffer.fPlanes,
+										   buffer.fPixelSize);
 			
 			#if qDNGBigEndian
 			
@@ -2561,13 +2813,22 @@ dng_rect dng_negative::DefaultCropArea () const
 			result.l -= result.r - imageSize.h;
 			result.r  = imageSize.h;
 			}
-			
+
+		// Clamp left/top to zero: if the crop size exceeds the image size
+		// the slide-back above can produce a negative origin, which would
+		// cause Trim() to shift the pixel buffer pointer before the
+		// allocation.
+
+		result.l = Max_int32 (0, result.l);
+
 		if (result.b > imageSize.v)
 			{
 			result.t -= result.b - imageSize.v;
 			result.b  = imageSize.v;
 			}
-			
+
+		result.t = Max_int32 (0, result.t);
+
 		}
 		
 	return result;
@@ -3980,10 +4241,35 @@ void dng_negative::PostParse (dng_host &host,
 			if (IsMakerNoteSafe () && info.fTIFFBlockOriginalOffset != kDNGStreamInvalidOffset)
 				{
 
+				if (shared.fMakerNoteCount > kMaxEmbeddedMakerNoteBlockSize)
+					{
+					ThrowBadFormat ("MakerNote block too large");
+					}
+
 				AutoPtr<dng_memory_block> block (host.Allocate (shared.fMakerNoteCount));
-				
-				stream.SetReadPosition (shared.fMakerNoteOffset + info.fTIFFBlockOriginalOffset -
-																  info.fTIFFBlockOffset);
+
+				// CR-4208475 M-L6: Compute the MakerNote read position
+				// with explicit underflow / overflow checks instead of
+				// the open-coded `a + b - c` uint64 expression. The
+				// subtraction (fTIFFBlockOriginalOffset - fTIFFBlockOffset)
+				// can wrap when the original offset was below the current
+				// block offset, and the subsequent add can wrap on huge
+				// fMakerNoteOffset values. dng_stream::SetReadPosition
+				// already rejects an out-of-range position, but failing
+				// here gives a clearer diagnostic.
+
+				if (info.fTIFFBlockOriginalOffset < info.fTIFFBlockOffset)
+					{
+					ThrowBadFormat ("Inverted TIFF block offsets while "
+									"resolving MakerNote position");
+					}
+
+				uint64 makerNotePos =
+					SafeUint64Add (shared.fMakerNoteOffset,
+								   info.fTIFFBlockOriginalOffset -
+								   info.fTIFFBlockOffset);
+
+				stream.SetReadPosition (makerNotePos);
 					
 				stream.Get (block->Buffer (), shared.fMakerNoteCount);
 									
@@ -3997,6 +4283,11 @@ void dng_negative::PostParse (dng_host &host,
 		
 		if (shared.fIPTC_NAA_Count)
 			{
+
+			if (shared.fIPTC_NAA_Count > kMaxEmbeddedIPTCBlockSize)
+				{
+				ThrowBadFormat ("IPTC block too large");
+				}
 			
 			AutoPtr<dng_memory_block> block (host.Allocate (shared.fIPTC_NAA_Count));
 			
@@ -4018,12 +4309,10 @@ void dng_negative::PostParse (dng_host &host,
 		if (shared.fXMPCount)
 			{
 			
-			AutoPtr<dng_memory_block> block (host.Allocate (shared.fXMPCount));
-			
-			stream.SetReadPosition (shared.fXMPOffset);
-			
-			stream.Get (block->Buffer	   (),
-						block->LogicalSize ());
+			AutoPtr<dng_memory_block> block (ReadEmbeddedXMPBlock (host,
+																	stream,
+																	shared.fXMPOffset,
+																	shared.fXMPCount));
 						
 			Metadata ().SetEmbeddedXMP (host,
 										block->Buffer	   (),
@@ -5841,7 +6130,12 @@ dng_image * EncodeImageForCompression (dng_host &host,
 		{
 		return nullptr;
 		}
-  
+
+	if (srcImage.Planes () > kMaxColorPlanes)
+		{
+		ThrowBadFormat ();
+		}
+
 	real64 lower [kMaxColorPlanes];
 	real64 upper [kMaxColorPlanes];
 	
@@ -6687,7 +6981,16 @@ void dng_negative::ConvertToProxy (dng_host &host,
 								   uint32 proxySize,
 								   uint64 proxyCount)
 	{
-	
+
+	// ConvertToProxy requires a valid default crop area. An empty rect here
+	// means the negative has no crop metadata, which is a file format error
+	// in this context.
+
+	if (DefaultCropArea ().IsEmpty ())
+		{
+		ThrowBadFormat ();
+		}
+
 	if (!proxySize)
 		{
 		proxySize = kMaxImageSide;
@@ -6885,6 +7188,16 @@ void dng_negative::ConvertToProxy (dng_host &host,
 	const dng_rect defaultCropArea = DefaultCropArea ();
 
 	const dng_rect originalStage3Bounds = Stage3Image ()->Bounds ();
+
+	// Validate that the crop area is contained within the stage 3 image.
+	// A mismatch here indicates malformed file metadata (e.g. a large
+	// DefaultCropSize from the primary IFD applied to a smaller enhanced
+	// image), which is a file format error.
+
+	if (!originalStage3Bounds.Contains (defaultCropArea))
+		{
+		ThrowBadFormat ();
+		}
 
 	if (!rawImageOK)
 		{
