@@ -71,6 +71,77 @@ def extract_source(zip_path, extract_to):
                 with zip_ref.open(source_path) as source, open(target_path, 'wb') as target:
                     shutil.copyfileobj(source, target)
 
+def merge_dir(base_dir, theirs_dir, ours_dir):
+    all_files = set()
+    for root, _, files in os.walk(base_dir):
+        for f in files:
+            all_files.add(os.path.relpath(os.path.join(root, f), base_dir))
+    for root, _, files in os.walk(theirs_dir):
+        for f in files:
+            all_files.add(os.path.relpath(os.path.join(root, f), theirs_dir))
+
+    conflicts = []
+
+    for f in all_files:
+        base_file = os.path.join(base_dir, f)
+        theirs_file = os.path.join(theirs_dir, f)
+        ours_file = os.path.join(ours_dir, f)
+
+        base_exists = os.path.exists(base_file)
+        theirs_exists = os.path.exists(theirs_file)
+        ours_exists = os.path.exists(ours_file)
+
+        if theirs_exists and not base_exists:
+            if ours_exists:
+                print(f"Conflict: File {f} added upstream but already exists locally. Merging...")
+                empty_file = "/dev/null"
+                cmd = [
+                    "git", "merge-file",
+                    "-L", "Local (Android)",
+                    "-L", "Base (Empty)",
+                    "-L", "New Upstream",
+                    ours_file, empty_file, theirs_file
+                ]
+                res = subprocess.run(cmd)
+                if res.returncode != 0:
+                    conflicts.append(f)
+            else:
+                os.makedirs(os.path.dirname(ours_file), exist_ok=True)
+                shutil.copy2(theirs_file, ours_file)
+                print(f"Added: {f}")
+        elif base_exists and not theirs_exists:
+            if ours_exists:
+                diff_cmd = ["diff", "-q", base_file, ours_file]
+                res = subprocess.run(diff_cmd, capture_output=True)
+                if res.returncode == 0:
+                    os.remove(ours_file)
+                    print(f"Deleted: {f}")
+                else:
+                    print(f"Conflict: {f} deleted upstream but modified locally. Keeping local version.")
+                    conflicts.append(f)
+        else:
+            if ours_exists:
+                cmd = [
+                    "git", "merge-file",
+                    "-L", "Local (Android)",
+                    "-L", "Base (Old Upstream)",
+                    "-L", "New Upstream",
+                    ours_file, base_file, theirs_file
+                ]
+                res = subprocess.run(cmd)
+                if res.returncode != 0:
+                    print(f"Conflict in {f}")
+                    conflicts.append(f)
+            else:
+                diff_upstream = subprocess.run(["diff", "-q", base_file, theirs_file], capture_output=True)
+                if diff_upstream.returncode != 0:
+                    print(f"Conflict: {f} modified upstream but deleted locally. Restoring upstream version.")
+                    os.makedirs(os.path.dirname(ours_file), exist_ok=True)
+                    shutil.copy2(theirs_file, ours_file)
+                    conflicts.append(f)
+
+    return conflicts
+
 def main():
     if not os.path.exists(VERSIONS_DIR):
         os.makedirs(VERSIONS_DIR)
@@ -89,7 +160,6 @@ def main():
         # return # For testing, I'll continue if I want to force it, but let's follow the request.
         # sys.exit(0)
 
-    # Determine new zip filename from URL
     new_zip_name = os.path.basename(zip_url)
     new_zip_path = os.path.join(VERSIONS_DIR, new_zip_name)
 
@@ -98,7 +168,6 @@ def main():
     else:
         print(f"{new_zip_path} already exists.")
 
-    # Create diff and apply
     with tempfile.TemporaryDirectory() as tmpdir:
         old_src = os.path.join(tmpdir, "old")
         new_src = os.path.join(tmpdir, "new")
@@ -108,25 +177,21 @@ def main():
         extract_source(curr_zip_path, old_src)
         extract_source(new_zip_path, new_src)
 
-        patch_file = os.path.join(tmpdir, "update.patch")
-        print(f"Creating patch...")
-        # Use diff -Naur to handle new/deleted files
+        print(f"Checking for differences...")
         result = subprocess.run(["diff", "-Naur", "old", "new"], cwd=tmpdir, capture_output=True, text=True)
-
-        with open(patch_file, "w") as f:
-            f.write(result.stdout)
-
         if not result.stdout:
             print("No differences found between upstream versions.")
             sys.exit(0)
 
-        print(f"Applying patch to {SOURCE_DIR}...")
-        # Apply patch with -p1 because the diff was created in tmpdir with old/ and new/
-        patch_cmd = ["patch", "-p1", "-i", patch_file]
-        try:
-            subprocess.run(patch_cmd, cwd=SOURCE_DIR, check=True)
-        except subprocess.CalledProcessError:
-            print("Patch failed to apply cleanly. Manual resolution may be required.")
+        print(f"Merging changes into {SOURCE_DIR}...")
+        conflicts = merge_dir(old_src, new_src, SOURCE_DIR)
+
+        if conflicts:
+            print("\nMerge conflicts occurred in the following files. Please resolve them:")
+            for f in conflicts:
+                print(f"  {os.path.join(SOURCE_DIR, f)}")
+            print("\nOnce conflicts are resolved, you can commit the changes.")
+            update_readme(zip_url, latest_version)
             sys.exit(1)
 
     update_readme(zip_url, latest_version)
