@@ -508,6 +508,14 @@ class dng_jxl_io_buffer
 						size_t remaining)
 			{
 
+			if (stream.Position () > stream.Length () ||
+				fIndex > fMaxBufferSize				 ||
+				fDataSize > fMaxBufferSize			 ||
+				remaining > fDataSize)
+				{
+				ThrowBadFormat ("Invalid JXL IO buffer state");
+				}
+
 			size_t bytes_remaining_in_stream =
 				(size_t) (stream.Length () - stream.Position ());
 
@@ -533,22 +541,46 @@ class dng_jxl_io_buffer
 
 			// Update our pointer past the previously-consumed bytes.
 
+			if (prev_read_size > fMaxBufferSize - fIndex)
+				{
+				ThrowBadFormat ("Invalid JXL IO buffer state");
+				}
+
 			fIndex += prev_read_size;
 
-			// If reading the next chunk would spill beyond the end of our
-			// buffer, then reset to the beginning of our buffer. We need to
-			// move the remaining data. If our internal buffer is much larger
-			// than the chunk size, then this will be relatively rare.
+			if (remaining > fMaxBufferSize - fIndex)
+				{
+				ThrowBadFormat ("Invalid JXL IO buffer state");
+				}
 
-			if (fIndex + next_read_size > fMaxBufferSize)
+			// If reading the next chunk would spill beyond the end of our
+			// buffer, then reset to the beginning of our buffer. We need to move
+			// the remaining data. If our internal buffer is much larger than the
+			// chunk size, then this will be relatively rare.
+
+			size_t bytes_available_in_buffer = fMaxBufferSize - fIndex - remaining;
+
+			if (next_read_size > bytes_available_in_buffer && fIndex != 0)
 				{
 
 				memmove (fBlock->Buffer (),
 						 fBlock->Buffer_uint8 () + fIndex,
 						 remaining);
-						 
+
 				fIndex = 0;
-				
+
+				bytes_available_in_buffer = fMaxBufferSize - remaining;
+
+				}
+
+			if (next_read_size > bytes_available_in_buffer)
+				{
+				next_read_size = bytes_available_in_buffer;
+				}
+
+			if (next_read_size == 0)
+				{
+				ThrowBadFormat ("JXL decoder retained too much input");
 				}
 
 			// Read from the stream.
@@ -719,8 +751,10 @@ class jxl_data_writer2
 
 		AutoPtr<dng_memory_block> fBlock;
 
+		size_t fBufferSize = 0ULL;
+
 		size_t fPosition = 0ULL;
-		
+
 		size_t fFinalizedPosition = 0ULL;
 
 		size_t fStartPosition = 0ULL;
@@ -785,7 +819,9 @@ class jxl_data_writer2
 
 			fStartPosition = fPosition;
 
-			*size = (size_t) fBlock->LogicalSize ();
+			fBufferSize = (size_t) fBlock->LogicalSize ();
+
+			*size = fBufferSize;
 
 			return fBlock->Buffer ();
 
@@ -800,9 +836,19 @@ class jxl_data_writer2
 					int (written_bytes));
 
 			#endif
-			
+
+			if (written_bytes > fBufferSize)
+				{
+				ThrowBadFormat ("Invalid JXL output buffer state");
+				}
+
+			if (written_bytes > size_t (-1) - fPosition)
+				{
+				ThrowOverflow ("JXL output position overflow");
+				}
+
 			fPosition += written_bytes;
-			
+
 			}
 		
 		void set_finalized_position (size_t finalized_position)
@@ -815,15 +861,26 @@ class jxl_data_writer2
 					int (finalized_position));
 
 			#endif
-			
+
 			fFinalizedPosition = finalized_position;
-			
-			if (finalized_position > fStartPosition &&
-				(finalized_position < fStartPosition + kMaxSize))
+
+			if (finalized_position < fStartPosition)
+				{
+				ThrowBadFormat ("Invalid JXL finalized position");
+				}
+
+			size_t finalizedBytes = finalized_position - fStartPosition;
+
+			if (finalizedBytes > fBufferSize)
+				{
+				ThrowBadFormat ("Invalid JXL finalized byte count");
+				}
+
+			if (finalizedBytes > 0)
 				{
 
 				fStream.Put (fBlock->Buffer (),
-							 uint32 (finalized_position - fStartPosition));
+							 uint32 (finalizedBytes));
 
 				}
 			
@@ -980,7 +1037,7 @@ class jxl_image_chunk_reader
 			if (row_offset)
 				{
 				
-				*row_offset = size_t (buffer.fRowStep * buffer.fPixelSize);
+				*row_offset = (size_t) SafeUint32Mult ((uint32) buffer.fRowStep, buffer.fPixelSize);
 				
 				}
 
@@ -1191,7 +1248,7 @@ class jxl_buffer_chunk_reader
 			if (row_offset)
 				{
 				
-				*row_offset = size_t (buffer.fRowStep * buffer.fPixelSize);
+				*row_offset = (size_t) SafeUint32Mult ((uint32) buffer.fRowStep, buffer.fPixelSize);
 
 				}
 
@@ -1997,9 +2054,6 @@ static JxlEncoderPtr EncodeJXL_Common (dng_host &host,
 
 	previewPixelBuffer.fPlanes = planes;
 
-	DNG_REQUIRE (previewPixelBuffer.fArea.W () <= 0x7fffffff,
-				 "fArea.W too large");
-
 	previewPixelBuffer.fPlaneStep = 1;
 	previewPixelBuffer.fColStep   = (int32) planes;
 	previewPixelBuffer.fRowStep   = SafeInt32Mult ((int32) planes,
@@ -2240,6 +2294,14 @@ static void EncodeJXL (dng_host &host,
 
 class dng_jxl_box_reader
 	{
+
+	private:
+
+		enum
+			{
+			kInitialJXLBoxBufferSize = 4096,
+			kMaxJXLBoxDataSize	   = 128 * 1024 * 1024
+			};
 		
 	public:
 
@@ -2259,24 +2321,39 @@ class dng_jxl_box_reader
 
 		dng_jxl_decoder &fDecoder;
 
+		// Accumulated stream offset of the current box (advances after each
+		// box completes). Initialized to the stream position at decode start.
+
+		uint64 fCurrentOffset = 0;
+
+		// Raw on-disk size of the current box (header + payload), as reported
+		// by JxlDecoderGetBoxSizeRaw. Used to advance fCurrentOffset.
+
+		uint64 fCurrentRawSize = 0;
+
 	public:
 
 		dng_jxl_box_reader (dng_host &host,
 							JxlDecoder *dec,
-							dng_jxl_decoder &decoder)
+							dng_jxl_decoder &decoder,
+							uint64 startPosition)
 			:	fHost (host)
 			,	fDec (dec)
 			,	fInfo (decoder.fInfo)
 			,	fDecoder (decoder)
+			,	fCurrentOffset (startPosition)
 			{
 			}
 
 		void HandleDecBox ()
 			{
-		
-			// Wrap up any previous box.
+
+			// Finish the previous box before advancing the stream offset,
+			// so FinishBox sees fCurrentOffset at the previous box's start.
 
 			CheckFinishBox ();
+
+			fCurrentOffset += fCurrentRawSize;
 
 			// Read box type.
 
@@ -2293,6 +2370,8 @@ class dng_jxl_box_reader
 			CheckResult (JxlDecoderGetBoxSizeRaw (fDec, &size),
 						 "JxlDecoderGetBoxSizeRaw",
 						 nullptr);
+
+			fCurrentRawSize = uint64 (size);
 
 			#if qLogJXL
 
@@ -2319,11 +2398,12 @@ class dng_jxl_box_reader
 
 				}
 
-			// This check might be a problem for large gain maps.
+			// Apply the same metadata-box size policy before requesting
+			// decompressed output from libjxl.
 
 			#if 1
 
-			else if (size > 128 * 1024 * 1024)
+			else if (size > kMaxJXLBoxDataSize)
 				 {
 
 				 #if qLogJXL
@@ -2346,7 +2426,7 @@ class dng_jxl_box_reader
 
 				if (fData.empty ())
 					{
-					fData.resize (4096);
+					fData.resize (kInitialJXLBoxBufferSize);
 					}
 
 				CheckResult (JxlDecoderSetBoxBuffer (fDec,
@@ -2366,9 +2446,31 @@ class dng_jxl_box_reader
 		
 			size_t remaining = JxlDecoderReleaseBoxBuffer (fDec);
 
+			if (fData.empty () ||
+				remaining > fData.size ())
+				{
+				ThrowBadFormat ("Invalid JXL box buffer state");
+				}
+
 			fIndex = fData.size () - remaining;
 
-			size_t newSize = 2 * fData.size ();
+			if (fData.size () >= kMaxJXLBoxDataSize)
+				{
+				ThrowBadFormat ("JXL box too large");
+				}
+
+			size_t newSize = fData.size () * 2;
+
+			if (newSize <= fData.size () ||
+				newSize > kMaxJXLBoxDataSize)
+				{
+				newSize = kMaxJXLBoxDataSize;
+				}
+
+			if (newSize <= fIndex)
+				{
+				ThrowBadFormat ("JXL box too large");
+				}
 
 			fData.resize (newSize);
 
@@ -2395,6 +2497,11 @@ class dng_jxl_box_reader
 
 				size_t remaining = JxlDecoderReleaseBoxBuffer (fDec);
 
+				if (remaining > fData.size ())
+					{
+					ThrowBadFormat ("Invalid JXL box buffer state");
+					}
+
 				fData.resize (fData.size () - remaining);
 
 				fHasCurrentBox = false;
@@ -2412,6 +2519,12 @@ class dng_jxl_box_reader
 
 		void FinishBox ()
 			{
+
+			// Expose this box's stream position and raw size on the decoder
+			// so that ProcessBox overrides can read them as context.
+
+			fDecoder.fCurrentBoxStreamOffset = fCurrentOffset;
+			fDecoder.fCurrentBoxRawSize      = fCurrentRawSize;
 
 			#if qLogJXL
 
@@ -2688,7 +2801,7 @@ void dng_jxl_decoder::Decode (dng_host &host,
 
 	JxlFrameHeader frameHeader;
 
-	dng_jxl_box_reader boxReader (host, dec, *this);
+	dng_jxl_box_reader boxReader (host, dec, *this, startPosition);
 
 	dng_jxl_decoder_callback_data cbData;
 
@@ -2894,20 +3007,27 @@ void dng_jxl_decoder::Decode (dng_host &host,
 					if (extra.name_length)
 						{
 
-						std::vector<char> temp (extra.name_length + 1);
+						// CR-4208475 N-L1: clamp the libjxl-reported length
+						// before the diagnostic +1 so a pathological
+						// UINT32_MAX cannot wrap the vector size to 0.
+
+						const uint32 nameLen =
+							Min_uint32 (extra.name_length, 65535u);
+
+						std::vector<char> temp (nameLen + 1);
 
 						char *name = temp.data ();
-						
+
 						CheckResult (JxlDecoderGetExtraChannelName
 									 (dec,
 									  i,
 									  name,
-									  extra.name_length + 1),
+									  nameLen + 1),
 									 "JxlDecoderGetExtraChannelName",
 									 nullptr);
 
 						printf ("  name: %s\n", name);
-						
+
 						}
 					
 					if (extra.type == JXL_CHANNEL_ALPHA)
@@ -3124,6 +3244,11 @@ void dng_jxl_decoder::Decode (dng_host &host,
 					
 					}
 
+				if (profile_size > 0xFFFFFFFF)
+					{
+					ThrowBadFormat ("ICC profile too large");
+					}
+
 				AutoPtr<dng_memory_block> profileBlock
 					(host.Allocate ((uint32) profile_size));
 
@@ -3178,13 +3303,20 @@ void dng_jxl_decoder::Decode (dng_host &host,
 				if (frameHeader.name_length)
 					{
 
-					std::vector<char> temp (frameHeader.name_length + 1);
+					// CR-4208475 N-L1: clamp the libjxl-reported length
+					// before the diagnostic +1 so a pathological
+					// UINT32_MAX cannot wrap the vector size to 0.
+
+					const uint32 nameLen =
+						Min_uint32 (frameHeader.name_length, 65535u);
+
+					std::vector<char> temp (nameLen + 1);
 
 					char *name = temp.data ();
 
 					CheckResult (JxlDecoderGetFrameName (dec,
 														 name,
-														 frameHeader.name_length + 1),
+														 nameLen + 1),
 								 "JxlDecoderGetFrameName",
 								 &parallelData);
 
@@ -3547,6 +3679,18 @@ void dng_jxl_decoder::Decode (dng_host &host,
 				info.fShared.Reset (host.Make_dng_shared ());
 				}
 
+			// Flush any C2PA manifest location detected during box processing.
+			// Done here because fShared is now guaranteed to be initialized.
+
+			if (fC2PAManifestOffset &&
+				!info.fShared->fC2PAManifestOffset)
+				{
+
+				info.fShared->fC2PAManifestOffset = fC2PAManifestOffset;
+				info.fShared->fC2PAManifestCount  = fC2PAManifestRawSize;
+
+				}
+
 			if (info.IFDCount () == 0)
 				{
 				info.fIFD.push_back (host.Make_dng_ifd ());
@@ -3645,6 +3789,11 @@ void dng_jxl_decoder::ProcessExifBox (dng_host &host,
 	if (fInfo && (data.size () > 4))
 		{
 
+		if (data.size () - 4 > 0xFFFFFFFF)
+			{
+			ThrowBadFormat ("Exif box too large");
+			}
+
 		dng_stream exifStream ((&data [0]) + 4,
 							   uint32 (data.size () - 4));
 
@@ -3665,6 +3814,11 @@ void dng_jxl_decoder::ProcessXMPBox (dng_host &host,
 	if (gVerbose)
 		{
 
+		if (data.size () > 0xFFFFFFFF)
+			{
+			ThrowBadFormat ("XMP box too large");
+			}
+
 		dng_memory_stream temp (host.Allocator ());
 
 		uint32 count = (uint32) data.size ();
@@ -3684,6 +3838,11 @@ void dng_jxl_decoder::ProcessXMPBox (dng_host &host,
 
 		try
 			{
+
+			if (data.size () > 0xFFFFFFFF)
+				{
+				ThrowBadFormat ("XMP box too large");
+				}
 
 			dng_xmp xmp (host.Allocator ());
 
@@ -3720,10 +3879,34 @@ void dng_jxl_decoder::ProcessXMPBox (dng_host &host,
 /*****************************************************************************/
 
 void dng_jxl_decoder::ProcessBox (dng_host & /* host */,
-								  const dng_string & /* name */,
-								  const std::vector<uint8> & /* data */)
+								  const dng_string &name,
+								  const std::vector<uint8> &data)
 	{
-	
+
+	// Detect embedded C2PA manifest store. In JXL BMFF containers, C2PA
+	// uses native JUMBF support via the "jumb" box type. The jumb payload
+	// begins with a "jumd" description sub-box whose content-type identifier
+	// starts with "c2pa" for a C2PA manifest store. The memcmp checks bytes
+	// 4-11 of the payload for the concatenation "jumd" + "c2pa":
+	//
+	//   data[0..3]  = jumd sub-box size (big-endian uint32)
+	//   data[4..7]  = "jumd" (description box type)
+	//   data[8..11] = first 4 bytes of content-type identifier ("c2pa")
+
+	if (name.Matches ("jumb", true)                              &&
+		data.size () >= 12                                       &&
+		memcmp (data.data () + 4, "jumdc2pa", 8) == 0           &&
+		!fC2PAManifestOffset)
+		{
+
+		// Record into side fields; Decode flushes them to fShared after the
+		// decode loop, where fShared is guaranteed to be fully initialized.
+
+		fC2PAManifestOffset  = fCurrentBoxStreamOffset;
+		fC2PAManifestRawSize = (uint32) fCurrentBoxRawSize;
+
+		}
+
 	}
 
 /*****************************************************************************/

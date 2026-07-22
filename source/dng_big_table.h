@@ -165,6 +165,8 @@ class dng_big_table
 			return true;
 			}
 
+		virtual uint32 MaxCompressedDecodedStreamSize () const;
+
 		virtual bool GetStream (dng_stream &stream) = 0;
 
 		virtual void PutStream (dng_stream &stream,
@@ -739,7 +741,9 @@ class dng_rgb_table : public dng_big_table
 				
 				fMonochrome = true;
 				
-				uint32 count = fDivisions * fDivisions * fDivisions;
+				uint32 count = SafeUint32Mult (fDivisions,
+											   fDivisions,
+											   fDivisions);
 
 				const uint16 * sample = fSamples.Buffer_uint16 ();
 				
@@ -1363,7 +1367,8 @@ class dng_masked_rgb_table: private dng_uncopyable
 		void Validate () const;
 		
 		void GetStream (dng_host &host,
-						dng_stream &stream);
+						dng_stream &stream,
+						uint64 tagEnd);
 		
 		void PutStream (dng_stream &stream) const;
 
@@ -1448,7 +1453,8 @@ class dng_masked_rgb_tables: private dng_uncopyable
 
 		static dng_masked_rgb_tables * GetStream (dng_host &host,
 												  dng_stream &stream,
-												  bool isDraft);
+												  bool isDraft,
+												  uint32 tagCount);
 
 		composite_method CompositeMethod () const
 			{
